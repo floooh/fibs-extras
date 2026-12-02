@@ -10,6 +10,15 @@
  * - add post-build jobs to create Android APKs for each exe-target
  * - a runner to run on device via adb
  * - commands to prepare native debugging (see vscode.ts)
+ *
+ * Apps run fullscreen. To override the default label and icon, put an Android
+ * 'res' directory into '[target dir]/android/[target name]/res', e.g.:
+ *
+ * - 'values/strings.xml' with a string 'app_name' for the label
+ * - 'mipmap-[density]/ic_launcher.png' for the icon, or 'mipmap-anydpi-v26/ic_launcher.xml'
+ *   for an adaptive icon (this replaces all default icons)
+ *
+ * Run 'fibs config' after adding or removing files in this directory.
  */
 import { Configurer, Config, ConfigDesc, Project, Target, RunOptions, RunResult, log, util, host } from 'jsr:@floooh/fibs@^1';
 import { green, yellow } from 'jsr:@std/fmt@^1/colors';
@@ -129,6 +138,8 @@ function injectPostBuildStep(c: Configurer) {
             if (project.isAndroid()) {
                 for (const target of project.targets()) {
                     if (target.type === 'windowed-exe') {
+                        const appResDir = `${target.dir}/android/${target.name}/res`.replaceAll('\\', '/');
+                        const hasAppResDir = util.dirExists(appResDir);
                         str += `add_custom_command(TARGET ${target.name} POST_BUILD `;
                         str += `COMMAND \${DENO} run --allow-all --no-config "${c.selfDir()}/android/create-apk.ts" `;
                         str += `--importdir "${c.selfDir()}" `;
@@ -139,13 +150,36 @@ function injectPostBuildStep(c: Configurer) {
                         str += `--abi \${ANDROID_ABI} `;
                         str += `--platformversion \${ANDROID_PLATFORM_LEVEL} `;
                         str += `--buildtoolsversion ${androidBuildToolsVersion} `;
+                        if (hasAppResDir) {
+                            str += `--resdir "${appResDir}" `;
+                        }
                         str += `--package ${getPackageName(target)})\n`;
+                        // NOTE: the APK is only created when the target links, relink on resource changes
+                        if (hasAppResDir) {
+                            const files = listFiles(appResDir).map((path) => `"${path}"`);
+                            if (files.length > 0) {
+                                str += `set_property(TARGET ${target.name} APPEND PROPERTY LINK_DEPENDS ${files.join(' ')})\n`;
+                            }
+                        }
                     }
                 }
             }
             return str;
         }
     })
+}
+
+function listFiles(dir: string): string[] {
+    const res: string[] = [];
+    for (const entry of Deno.readDirSync(dir)) {
+        const path = `${dir}/${entry.name}`;
+        if (entry.isDirectory) {
+            res.push(...listFiles(path));
+        } else if (entry.isFile) {
+            res.push(path);
+        }
+    }
+    return res;
 }
 
 async function javaToolExists(cmd: string): Promise<boolean> {

@@ -5,7 +5,7 @@ import { copy } from 'jsr:@std/fs@^1';
 import { util } from 'jsr:@floooh/fibs@^1'
 
 const args = parseArgs(Deno.args, {
-    string: ['importdir', 'builddir', 'sdkdir', 'name', 'abi', 'platformversion', 'buildtoolsversion', 'package', 'targetdistdir']
+    string: ['importdir', 'builddir', 'sdkdir', 'name', 'abi', 'platformversion', 'buildtoolsversion', 'package', 'targetdistdir', 'resdir']
 });
 
 function argError(arg: string): never {
@@ -38,6 +38,9 @@ if (args.package === undefined) {
 }
 if (args.targetdistdir === undefined) {
     argError('targetdistdir');
+}
+if ((args.resdir !== undefined) && !util.dirExists(args.resdir)) {
+    throw new Error(`resource directory ${args.resdir} not found`);
 }
 
 // android.jar is the new rt.jar
@@ -89,8 +92,40 @@ const soSrcPath = `${buildDir}/${soFilename}`;
 const soDstPath = `${libsDir}/${soFilename}`;
 Deno.copyFileSync(soSrcPath, soDstPath);
 
-// copy dummy resource dir
+// copy default resources (remove resources from earlier builds first)
+Deno.removeSync(resDir, { recursive: true });
 await copy(`${importDir}/android/assets/res`, resDir, { overwrite: true });
+
+// NOTE: resources are overridden per density, so if the app provides its own icon,
+// remove all default icons (otherwise devices with other densities use the default icon)
+if ((args.resdir !== undefined) && hasLauncherIcon(args.resdir)) {
+    for (const entry of Deno.readDirSync(resDir)) {
+        if (entry.isDirectory && entry.name.startsWith('mipmap')) {
+            Deno.removeSync(`${resDir}/${entry.name}`, { recursive: true });
+        }
+    }
+}
+
+function hasLauncherIcon(dir: string): boolean {
+    for (const entry of Deno.readDirSync(dir)) {
+        if (entry.isDirectory && entry.name.startsWith('mipmap')) {
+            for (const file of Deno.readDirSync(`${dir}/${entry.name}`)) {
+                if (file.name.startsWith('ic_launcher.')) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// default app label (the app res dir can override 'app_name')
+util.ensureDir(`${resDir}/values`);
+Deno.writeTextFileSync(`${resDir}/values/strings.xml`, `<resources>\n  <string name="app_name">${name}</string>\n</resources>\n`);
+
+// NOTE: with multiple res dirs the first has priority, and --auto-add-overlay
+// adds the default resources which the app res dir doesn't override
+const resArgs = [...(args.resdir !== undefined ? ['-S', args.resdir] : []), '-S', 'res', '--auto-add-overlay'];
 
 // generate manifest file
 let manifest = '';
@@ -105,9 +140,11 @@ manifest += `  <uses-feature android:glEsVersion="0x00030000"></uses-feature>\n`
 // NOTE: opt out of predictive back so that AKEYCODE_BACK keeps being delivered to the NativeActivity,
 // the attribute only exists since API level 33 (older android.jar versions would fail in aapt)
 const backCallbackAttr = (Number(platformVersion) >= 33) ? ' android:enableOnBackInvokedCallback="false"' : '';
-manifest += `  <application android:label="${name}" android:debuggable="true" android:hasCode="false"${backCallbackAttr}>\n`;
+manifest += `  <application android:label="@string/app_name" android:icon="@mipmap/ic_launcher" android:debuggable="true" android:hasCode="false"${backCallbackAttr}>\n`;
 manifest += `    <activity android:name="android.app.NativeActivity"\n`;
-manifest += `      android:label="${name}"\n`;
+manifest += `      android:label="@string/app_name"\n`;
+// NOTE: without status bar, the window does not overlap the display cutout
+manifest += `      android:theme="@android:style/Theme.NoTitleBar.Fullscreen"\n`;
 manifest += `      android:launchMode="singleTask"\n`;
 manifest += `      android:exported="true"\n`;
 manifest += `      android:screenOrientation="fullUser"\n`;
@@ -127,7 +164,7 @@ await util.runCmd(AAPT, {
     args: [
         'package',
         '-v', '-f', '-m',
-        '-S', 'res',
+        ...resArgs,
         '-A', 'assets',
         '-J', 'src',
         '-M', 'AndroidManifest.xml',
@@ -169,7 +206,7 @@ await util.runCmd(AAPT, {
     args: [
         'package',
         '-v', '-f',
-        '-S', 'res',
+        ...resArgs,
         '-A', 'assets',
         '-M', 'AndroidManifest.xml',
         '-I', ANDROID_JAR,
